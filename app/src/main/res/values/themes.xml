@@ -1,0 +1,6 @@
+<resources>
+    <style name="Theme.Energy2027" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:statusBarColor">#1e3a8a</item>
+        <item name="android:navigationBarColor">#0b1120</item>
+    </style>
+</resources>
