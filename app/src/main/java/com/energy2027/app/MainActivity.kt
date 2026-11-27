@@ -2,7 +2,9 @@ package com.energy2027.app
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.AlarmManager
 import android.app.DownloadManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -10,13 +12,16 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.AlarmClock
 import android.webkit.*
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.work.*
 import java.io.File
+import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
 
@@ -24,9 +29,8 @@ class MainActivity : AppCompatActivity() {
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
 
     private val appUrl = "https://energy-2027.vercel.app/"
-    private val rootDownloadFolder = "Energy-2027"
+    private val rootDownloadFolder = "منصة هندسة الطاقة والنظم الكهربية"
 
-    // منتقي الملفات لرفع ملفات PDF من الموبايل (لوحة الأدمن)
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -35,7 +39,6 @@ class MainActivity : AppCompatActivity() {
         filePathCallback = null
     }
 
-    // طلب أذونات الإشعارات (أندرويد 13+) أو التخزين (أندرويد 9 وأقل)
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { }
@@ -45,6 +48,8 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
 
         requestNeededPermissions()
+        NotificationHelper.createChannels(this)
+        scheduleBackgroundNotifications()
 
         webView = WebView(this)
         setContentView(webView)
@@ -63,7 +68,6 @@ class MainActivity : AppCompatActivity() {
         cookieManager.setAcceptCookie(true)
         cookieManager.setAcceptThirdPartyCookies(webView, true)
 
-        // ربط الجسر البرمجي مع app.js
         webView.addJavascriptInterface(WebAppInterface(this), "AndroidApp")
 
         webView.webViewClient = object : WebViewClient() {
@@ -93,17 +97,17 @@ class MainActivity : AppCompatActivity() {
                         <html dir="rtl" lang="ar"><head><meta charset="UTF-8">
                         <meta name="viewport" content="width=device-width, initial-scale=1.0">
                         <style>
-                          body{font-family:sans-serif;background:#0b1120;color:#f1f5f9;display:flex;
+                          body{font-family:sans-serif;background:#070d19;color:#f1f5f9;display:flex;
                                align-items:center;justify-content:center;height:100vh;margin:0;text-align:center;padding:24px;}
-                          .box{background:#1e293b;padding:28px 22px;border-radius:16px;max-width:340px;width:100%;}
+                          .box{background:#111c33;padding:28px 22px;border-radius:16px;max-width:340px;width:100%;}
                           h2{margin:0 0 10px;color:#60a5fa;}
                           p{color:#94a3b8;font-size:14px;margin:0 0 20px;}
-                          button{background:#2563eb;color:#fff;border:none;padding:12px 24px;border-radius:10px;
+                          button{background:#1d4ed8;color:#fff;border:none;padding:12px 24px;border-radius:10px;
                                  font-size:15px;font-weight:bold;cursor:pointer;width:100%;}
                         </style></head><body>
                           <div class="box">
                             <h2>لا يوجد اتصال بالإنترنت</h2>
-                            <p>تأكد من اتصالك بالشبكة ثم أعد المحاولة لفتح منصة Energy 2027.</p>
+                            <p>تأكد من اتصالك بالشبكة ثم أعد المحاولة لفتح منصة هندسة الطاقة والنظم الكهربية.</p>
                             <button onclick="window.location.href='$appUrl'">إعادة المحاولة</button>
                           </div>
                         </body></html>
@@ -145,7 +149,50 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        webView.loadUrl(appUrl)
+        webView.loadUrl(resolveStartUrl(intent))
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val targetPage = intent.getStringExtra("open_page")
+        if (!targetPage.isNullOrEmpty()) {
+            webView.evaluateJavascript("if(typeof navigateTo==='function'){navigateTo('$targetPage');}", null)
+        } else if (intent.data != null) {
+            webView.loadUrl(intent.data.toString())
+        }
+    }
+
+    private fun resolveStartUrl(intent: Intent?): String {
+        val deepUri = intent?.data?.toString()
+        if (!deepUri.isNullOrEmpty() && deepUri.startsWith("https://energy-2027.vercel.app")) {
+            return deepUri
+        }
+        val page = intent?.getStringExtra("open_page")
+        return if (!page.isNullOrEmpty()) "$appUrl#$page" else appUrl
+    }
+
+    private fun scheduleBackgroundNotifications() {
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .build()
+
+        // فحص تلقائي كل 15 دقيقة في الخلفية للإضافات الجديدة ومواعيد التسليم
+        val periodicWork = PeriodicWorkRequestBuilder<NotificationWorker>(15, TimeUnit.MINUTES)
+            .setConstraints(constraints)
+            .build()
+
+        WorkManager.getInstance(this).enqueueUniquePeriodicWork(
+            "EPSE_Notif_Sync",
+            ExistingPeriodicWorkPolicy.KEEP,
+            periodicWork
+        )
+
+        // فحص فوري عند فتح التطبيق
+        val immediateWork = OneTimeWorkRequestBuilder<NotificationWorker>()
+            .setConstraints(constraints)
+            .build()
+        WorkManager.getInstance(this).enqueue(immediateWork)
     }
 
     private fun requestNeededPermissions() {
@@ -216,7 +263,7 @@ class MainActivity : AppCompatActivity() {
                     ).show()
                 } catch (_: Exception) {
                     try {
-                        val flatPath = "$rootDownloadFolder/${safeSubject}_${safeCategory}_$safeFile"
+                        val flatPath = "EPSE/${safeSubject}_${safeCategory}_$safeFile"
                         val request = DownloadManager.Request(Uri.parse(url)).apply {
                             setTitle(safeFile)
                             setDescription("$safeSubject — $safeCategory")
@@ -226,7 +273,7 @@ class MainActivity : AppCompatActivity() {
                         }
                         val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
                         dm.enqueue(request)
-                        Toast.makeText(context, "جاري الحفظ في: Downloads/$rootDownloadFolder", Toast.LENGTH_LONG).show()
+                        Toast.makeText(context, "جاري الحفظ في: Downloads/EPSE", Toast.LENGTH_LONG).show()
                     } catch (_: Exception) {
                         Toast.makeText(context, "جاري فتح التحميل في المتصفح...", Toast.LENGTH_SHORT).show()
                         try {
@@ -235,6 +282,59 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
+        }
+
+        // ضبط منبه حقيقي داخل تطبيق الساعة على هاتف الطالب
+        @JavascriptInterface
+        fun setPhoneAlarm(hour: Int, minute: Int, message: String) {
+            runOnUiThread {
+                try {
+                    val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+                        putExtra(AlarmClock.EXTRA_HOUR, hour)
+                        putExtra(AlarmClock.EXTRA_MINUTES, minute)
+                        putExtra(AlarmClock.EXTRA_MESSAGE, message)
+                        putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+                    }
+                    startActivity(intent)
+                } catch (_: Exception) {
+                    Toast.makeText(context, "تعذر فتح تطبيق المنبه على هذا الجهاز.", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+
+        // جدولة تذكير من التطبيق نفسه (عند الضغط عليه يفتح التطبيق مباشرة)
+        @JavascriptInterface
+        fun scheduleEventReminder(eventId: String, title: String, body: String, triggerAtMillis: Long) {
+            runOnUiThread {
+                try {
+                    val fireIntent = Intent(context, ReminderActionReceiver::class.java).apply {
+                        action = ReminderActionReceiver.ACTION_FIRE_REMINDER
+                        putExtra("event_id", eventId)
+                        putExtra("title", title)
+                        putExtra("body", body)
+                        putExtra("is_report", title.contains("تقرير") || body.contains("تقرير"))
+                    }
+                    val reqCode = (eventId.hashCode() and 0x7fffffff) % 50000
+                    val pi = PendingIntent.getBroadcast(
+                        context,
+                        reqCode,
+                        fireIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                    val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                    am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pi)
+                    Toast.makeText(context, "تم ضبط التذكير بنجاح! سيفتح التطبيق عند الضغط عليه ⏰", Toast.LENGTH_LONG).show()
+                } catch (_: Exception) {
+                    Toast.makeText(context, "تعذر جدولة التذكير.", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+
+        // مزامنة حالة إنجاز التقرير مع إشعارات الخلفية في الهاتف
+        @JavascriptInterface
+        fun markEventDone(eventId: String, isDone: Boolean) {
+            val prefs = context.getSharedPreferences(NotificationHelper.PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.edit().putBoolean("done_$eventId", isDone).apply()
         }
     }
 }
