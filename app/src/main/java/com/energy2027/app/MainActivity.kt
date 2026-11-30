@@ -38,6 +38,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingWebPermissionRequest: PermissionRequest? = null
 
     private val appUrl = "https://energy-2027.vercel.app/"
     private val rootDownloadFolder = "Energy-2027"
@@ -57,6 +58,30 @@ class MainActivity : AppCompatActivity() {
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { }
+
+    // طلب إذن الميكروفون وقت الحاجة لتسجيل الرسائل الصوتية داخل الدردشة
+    private val audioPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val req = pendingWebPermissionRequest
+        pendingWebPermissionRequest = null
+        if (req != null) {
+            if (granted) {
+                try {
+                    req.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+                } catch (_: Exception) {
+                    try { req.deny() } catch (_: Exception) { }
+                }
+            } else {
+                try { req.deny() } catch (_: Exception) { }
+                Toast.makeText(
+                    this,
+                    "يرجى السماح بإذن الميكروفون لتسجيل الرسائل الصوتية.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
 
     // العودة من شاشة السماح بتثبيت التطبيقات المجهولة لبدء تثبيت التحديث تلقائياً
     private val installPermissionLauncher = registerForActivityResult(
@@ -193,6 +218,39 @@ class MainActivity : AppCompatActivity() {
         }
 
         webView.webChromeClient = object : WebChromeClient() {
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                if (request == null) return
+                runOnUiThread {
+                    val origin = request.origin?.toString() ?: ""
+                    val wantsAudio = request.resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+                    if (wantsAudio && origin.startsWith("https://energy-2027.vercel.app")) {
+                        if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO)
+                            == PackageManager.PERMISSION_GRANTED
+                        ) {
+                            try {
+                                request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+                            } catch (_: Exception) {
+                                try { request.deny() } catch (_: Exception) { }
+                            }
+                        } else {
+                            pendingWebPermissionRequest?.let {
+                                try { it.deny() } catch (_: Exception) { }
+                            }
+                            pendingWebPermissionRequest = request
+                            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    } else {
+                        try { request.deny() } catch (_: Exception) { }
+                    }
+                }
+            }
+
+            override fun onPermissionRequestCanceled(request: PermissionRequest?) {
+                if (pendingWebPermissionRequest == request) {
+                    pendingWebPermissionRequest = null
+                }
+            }
+
             override fun onShowFileChooser(
                 webView: WebView?,
                 callback: ValueCallback<Array<Uri>>?,
@@ -201,9 +259,18 @@ class MainActivity : AppCompatActivity() {
                 filePathCallback?.onReceiveValue(null)
                 filePathCallback = callback
                 return try {
-                    val intent = params?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
-                        addCategory(Intent.CATEGORY_OPENABLE)
-                        type = "application/pdf"
+                    val acceptTypes = params?.acceptTypes ?: emptyArray()
+                    val wantsImage = acceptTypes.any { it.contains("image", ignoreCase = true) }
+                    val intent = if (wantsImage) {
+                        Intent(Intent.ACTION_GET_CONTENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "image/*"
+                        }
+                    } else {
+                        params?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "application/pdf"
+                        }
                     }
                     fileChooserLauncher.launch(intent)
                     true
@@ -238,6 +305,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        pendingWebPermissionRequest?.let {
+            try { it.deny() } catch (_: Exception) { }
+        }
+        pendingWebPermissionRequest = null
         if (updateReceiverRegistered) {
             try {
                 unregisterReceiver(updateDownloadReceiver)
