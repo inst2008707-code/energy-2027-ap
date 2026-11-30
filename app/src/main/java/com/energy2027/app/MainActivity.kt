@@ -108,6 +108,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    @Suppress("DEPRECATION")
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -130,7 +131,6 @@ class MainActivity : AppCompatActivity() {
         val settings = webView.settings
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
-        @Suppress("DEPRECATION")
         settings.databaseEnabled = true
         settings.allowFileAccess = true
         settings.loadsImagesAutomatically = true
@@ -247,12 +247,12 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    @Suppress("DEPRECATION")
     private fun getCurrentVersionCode(): Int {
         return try {
             val pInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+                packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0L))
             } else {
-                @Suppress("DEPRECATION")
                 packageManager.getPackageInfo(packageName, 0)
             }
             PackageInfoCompat.getLongVersionCode(pInfo).toInt()
@@ -261,12 +261,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    @Suppress("DEPRECATION")
     private fun getCurrentVersionName(): String {
         return try {
             val pInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+                packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0L))
             } else {
-                @Suppress("DEPRECATION")
                 packageManager.getPackageInfo(packageName, 0)
             }
             pInfo.versionName ?: "1.0"
@@ -398,6 +398,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        @Suppress("DEPRECATION")
         @JavascriptInterface
         fun downloadFile(url: String, subjectName: String, category: String, fileName: String) {
             runOnUiThread {
@@ -413,7 +414,6 @@ class MainActivity : AppCompatActivity() {
 
                 try {
                     if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
-                        @Suppress("DEPRECATION")
                         val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
                         val targetDir = File(downloadsDir, subPath)
                         if (!targetDir.exists()) targetDir.mkdirs()
@@ -508,6 +508,7 @@ class MainActivity : AppCompatActivity() {
             prefs.edit().putStringSet(NotificationHelper.KEY_DONE_EVENTS, set).apply()
         }
 
+        @Suppress("DEPRECATION")
         @JavascriptInterface
         fun saveImageFromBase64(base64Data: String, fileName: String) {
             runOnUiThread {
@@ -532,7 +533,6 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
 
-                    @Suppress("DEPRECATION")
                     val picturesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
                     val folder = File(picturesDir, rootDownloadFolder)
                     if (!folder.exists()) folder.mkdirs()
