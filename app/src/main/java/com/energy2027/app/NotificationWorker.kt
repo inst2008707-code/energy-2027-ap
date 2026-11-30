@@ -19,115 +19,93 @@ class NotificationWorker(
     override fun doWork(): Result {
         return try {
             val prefs = applicationContext.getSharedPreferences(NotificationHelper.PREFS_NAME, Context.MODE_PRIVATE)
-            val isFirstRun = !prefs.contains("last_notif_ts")
-            val lastTs = prefs.getLong("last_notif_ts", 0L)
+            val lastSeen = prefs.getLong(NotificationHelper.KEY_LAST_NOTIF_TS, 0L)
+            val requestUrl = "$apiBase?action=getNotifications&since=$lastSeen"
 
-            val responseText = httpGetWithRedirects("$apiBase?action=getNotifications&since=$lastTs")
-                ?: return Result.retry()
+            val responseText = fetchFollowingRedirects(requestUrl) ?: return Result.retry()
+            val json = JSONObject(responseText)
+            if (!json.optBoolean("success", false)) return Result.success()
 
-            val root = JSONObject(responseText)
-            if (!root.optBoolean("success", false)) return Result.success()
-
-            val serverTime = root.optLong("serverTime", System.currentTimeMillis())
-
-            // 1) إشعارات الإضافات الجديدة على المنصة
-            val notifs = root.optJSONArray("notifications")
-            if (notifs != null && notifs.length() > 0) {
-                if (isFirstRun) {
-                    // أول تشغيل: نحفظ أحدث وقت دون إغراق الهاتف بإشعارات قديمة
-                    var maxTs = serverTime
+            var maxTs = lastSeen
+            val notifs = json.optJSONArray("notifications")
+            if (notifs != null) {
+                // أول تشغيل: نحفظ آخر طابع زمني بدون إغراق المستخدم بإشعارات قديمة
+                if (lastSeen == 0L) {
                     for (i in 0 until notifs.length()) {
-                        val ts = notifs.getJSONObject(i).optLong("timestamp", 0L)
+                        val n = notifs.optJSONObject(i) ?: continue
+                        val ts = n.optLong("timestamp", 0L)
                         if (ts > maxTs) maxTs = ts
                     }
-                    prefs.edit().putLong("last_notif_ts", maxTs).apply()
+                    if (maxTs == 0L) maxTs = System.currentTimeMillis()
                 } else {
-                    var maxTs = lastTs
-                    val limit = minOf(notifs.length(), 4)
-                    for (i in 0 until limit) {
-                        val item = notifs.getJSONObject(i)
-                        val id = item.optString("id", "ntf_$i")
-                        val ts = item.optLong("timestamp", 0L)
+                    for (i in 0 until notifs.length()) {
+                        val n = notifs.optJSONObject(i) ?: continue
+                        val id = n.optString("id", "ntf_$i")
+                        val title = n.optString("title", "إشعار جديد")
+                        val body = n.optString("body", "")
+                        val target = n.optString("targetPage", "home")
+                        val ts = n.optLong("timestamp", 0L)
                         if (ts > maxTs) maxTs = ts
-                        val title = item.optString("title", "تحديث جديد على المنصة")
-                        val body = item.optString("body", "اضغط لفتح منصة هندسة الطاقة والنظم الكهربية")
-                        val targetPage = item.optString("targetPage", "home")
 
-                        val notifId = (id.hashCode() and 0x7fffffff) % 30000 + 100
-                        NotificationHelper.showUpdateNotification(
-                            applicationContext,
-                            notifId,
-                            title,
-                            body,
-                            targetPage
+                        NotificationHelper.showNotification(
+                            context = applicationContext,
+                            notificationId = id.hashCode(),
+                            channelId = NotificationHelper.CHANNEL_UPDATES,
+                            title = title,
+                            body = body,
+                            targetPage = target
                         )
                     }
-                    prefs.edit().putLong("last_notif_ts", maxTs).apply()
                 }
-            } else if (isFirstRun) {
-                prefs.edit().putLong("last_notif_ts", serverTime).apply()
             }
 
-            // 2) إشعارات متابعة تسليم التقارير والامتحانات القريبة ("انت عملت التقرير ده ولا لسه؟")
-            val upcoming = root.optJSONArray("upcomingAssessments")
-            if (upcoming != null) {
-                val now = System.currentTimeMillis()
-                for (i in 0 until upcoming.length()) {
-                    val ev = upcoming.getJSONObject(i)
+            // فحص المواعيد القريبة خلال 48 ساعة وتنبيه الطالب إذا لم يُنجزها
+            val doneSet = prefs.getStringSet(NotificationHelper.KEY_DONE_EVENTS, emptySet()) ?: emptySet()
+            val shownAssessments = (prefs.getStringSet(NotificationHelper.KEY_SHOWN_ASSESSMENTS, emptySet()) ?: emptySet()).toMutableSet()
+            val assessments = json.optJSONArray("upcomingAssessments")
+            val nowMs = System.currentTimeMillis()
+            val limit48h = nowMs + (48L * 60L * 60L * 1000L)
+
+            if (assessments != null) {
+                for (i in 0 until assessments.length()) {
+                    val ev = assessments.optJSONObject(i) ?: continue
                     val evId = ev.optString("id", "")
-                    if (evId.isEmpty()) continue
-                    if (prefs.getBoolean("done_$evId", false)) continue
-
                     val evTs = ev.optLong("timestamp", 0L)
-                    val diffMs = evTs - now
-                    if (diffMs <= 0L) continue
+                    if (evId.isEmpty() || doneSet.contains(evId)) continue
+                    if (evTs <= nowMs || evTs > limit48h) continue
 
-                    val hoursLeft = diffMs / (1000.0 * 60.0 * 60.0)
-                    val stage = when {
-                        hoursLeft <= 3.0 -> 4
-                        hoursLeft <= 12.0 -> 3
-                        hoursLeft <= 24.0 -> 2
-                        hoursLeft <= 48.0 -> 1
-                        else -> 0
-                    }
-                    if (stage == 0) continue
+                    val alertKey = "${evId}_48h"
+                    if (shownAssessments.contains(alertKey)) continue
 
-                    val lastStage = prefs.getInt("stage_$evId", 0)
-                    if (stage <= lastStage) continue
-
-                    val type = ev.optString("type", "موعد")
+                    val evType = ev.optString("type", "موعد")
                     val subName = ev.optString("subjectName", "مادة دراسية")
+                    val evDate = ev.optString("date", "")
+                    val evTime = ev.optString("time", "")
                     val scope = ev.optString("examScope", "")
-                    val remainingStr = formatRemaining(diffMs)
-                    val isReport = (type == "تسليم تقرير")
 
-                    val title = if (isReport) {
-                        "⏰ قرب تسليم التقرير — $subName"
+                    val title = "تذكير قريب: $evType — $subName"
+                    val body = if (evType == "تسليم تقرير") {
+                        "هل أنجزت هذا التقرير؟ موعد التسليم $evDate الساعة $evTime. $scope".trim()
                     } else {
-                        "⚠️ قرب موعد $type — $subName"
+                        "موعد $evType يوم $evDate الساعة $evTime. $scope".trim()
                     }
 
-                    val body = if (isReport) {
-                        "انت عملت التقرير ده ولا لسه؟ متبقي $remainingStr على موعد التسليم!" +
-                            if (scope.isNotEmpty()) " المطلوب: $scope" else ""
-                    } else {
-                        "متبقي $remainingStr على $type! هل انت جاهز؟" +
-                            if (scope.isNotEmpty()) " الجزء المقرر: $scope" else ""
-                    }
-
-                    val notifId = (evId.hashCode() and 0x7fffffff) % 30000 + 50000
-                    NotificationHelper.showDeadlineCheckinNotification(
+                    NotificationHelper.showNotification(
                         context = applicationContext,
-                        notifId = notifId,
-                        eventId = evId,
+                        notificationId = alertKey.hashCode(),
+                        channelId = NotificationHelper.CHANNEL_REMINDERS,
                         title = title,
                         body = body,
-                        isReport = isReport
+                        targetPage = "schedule"
                     )
-
-                    prefs.edit().putInt("stage_$evId", stage).apply()
+                    shownAssessments.add(alertKey)
                 }
             }
+
+            prefs.edit()
+                .putLong(NotificationHelper.KEY_LAST_NOTIF_TS, maxTs)
+                .putStringSet(NotificationHelper.KEY_SHOWN_ASSESSMENTS, shownAssessments)
+                .apply()
 
             Result.success()
         } catch (_: Exception) {
@@ -135,45 +113,27 @@ class NotificationWorker(
         }
     }
 
-    private fun formatRemaining(ms: Long): String {
-        val totalHours = ms / (1000L * 60L * 60L)
-        val days = totalHours / 24L
-        val remHours = totalHours % 24L
-        val mins = (ms % (1000L * 60L * 60L)) / (1000L * 60L)
-        return when {
-            days >= 1L -> "$days يوم و $remHours ساعة"
-            totalHours >= 1L -> "$totalHours ساعة و $mins دقيقة"
-            else -> "$mins دقيقة"
-        }
-    }
-
-    private fun httpGetWithRedirects(startUrl: String): String? {
+    private fun fetchFollowingRedirects(startUrl: String): String? {
         var currentUrl = startUrl
-        for (attempt in 0 until 6) {
+        for (hop in 0 until 5) {
             val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = false
                 requestMethod = "GET"
-                connectTimeout = 15000
-                readTimeout = 15000
+                connectTimeout = 15_000
+                readTimeout = 20_000
+                instanceFollowRedirects = true
             }
             val code = conn.responseCode
             if (code in 300..399) {
                 val loc = conn.getHeaderField("Location")
                 conn.disconnect()
-                if (loc.isNullOrEmpty()) return null
+                if (loc.isNullOrBlank()) return null
                 currentUrl = loc
                 continue
             }
             if (code == HttpURLConnection.HTTP_OK) {
-                val reader = BufferedReader(InputStreamReader(conn.inputStream, "UTF-8"))
-                val sb = StringBuilder()
-                var line: String?
-                while (reader.readLine().also { line = it } != null) {
-                    sb.append(line)
-                }
-                reader.close()
+                val text = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
                 conn.disconnect()
-                return sb.toString()
+                return text
             }
             conn.disconnect()
             return null

@@ -1,133 +1,151 @@
 package com.energy2027.app
 
+import android.Manifest
+import android.app.AlarmManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import org.json.JSONObject
 
 object NotificationHelper {
 
-    const val CHANNEL_UPDATES = "epse_updates_channel"
-    const val CHANNEL_DEADLINES = "epse_deadlines_channel"
-    const val PREFS_NAME = "epse_app_prefs"
+    const val CHANNEL_UPDATES = "energy_updates_channel"
+    const val CHANNEL_REMINDERS = "energy_reminders_channel"
+    const val PREFS_NAME = "energy_2027_prefs"
+    const val KEY_LAST_NOTIF_TS = "last_notif_ts"
+    const val KEY_DONE_EVENTS = "done_events_set"
+    const val KEY_SHOWN_ASSESSMENTS = "shown_assessments_set"
+    const val KEY_SCHEDULED_REMINDERS = "scheduled_reminders_json"
+    const val EXTRA_TARGET_PAGE = "extra_target_page"
 
-    fun createChannels(context: Context) {
+    fun ensureChannels(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
             val updatesChannel = NotificationChannel(
                 CHANNEL_UPDATES,
-                "تحديثات وإضافات المنصة",
+                "إشعارات وتحديثات المنصة",
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
-                description = "إشعارات فورية عند إضافة محاضرات أو ملفات أو مواعيد أو برامج جديدة"
-                enableVibration(true)
+                description = "الإعلانات والملفات والمواعيد الجديدة من منصة هندسة الطاقة"
             }
 
-            val deadlinesChannel = NotificationChannel(
-                CHANNEL_DEADLINES,
-                "تنبيهات التقارير والامتحانات",
+            val remindersChannel = NotificationChannel(
+                CHANNEL_REMINDERS,
+                "تذكيرات الامتحانات والتقارير",
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
-                description = "تذكيرات متابعة التقارير والامتحانات القريبة"
-                enableVibration(true)
+                description = "تنبيهات ومنبهات المواعيد والتقارير القريبة"
             }
 
             nm.createNotificationChannel(updatesChannel)
-            nm.createNotificationChannel(deadlinesChannel)
+            nm.createNotificationChannel(remindersChannel)
         }
     }
 
-    fun showUpdateNotification(context: Context, notifId: Int, title: String, body: String, targetPage: String) {
-        createChannels(context)
-        val openIntent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
-            putExtra("open_page", targetPage)
+    fun showNotification(
+        context: Context,
+        notificationId: Int,
+        channelId: String,
+        title: String,
+        body: String,
+        targetPage: String = "home"
+    ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) return
         }
-        val pi = PendingIntent.getActivity(
+
+        ensureChannels(context)
+
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_TARGET_PAGE, targetPage)
+        }
+
+        val pendingIntent = PendingIntent.getActivity(
             context,
-            notifId,
+            notificationId,
             openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val builder = NotificationCompat.Builder(context, CHANNEL_UPDATES)
-            .setSmallIcon(R.mipmap.ic_launcher)
+        val notification = NotificationCompat.Builder(context, channelId)
+            .setSmallIcon(R.mipmap.ic_launcher_round)
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
-            .setContentIntent(pi)
+            .setContentIntent(pendingIntent)
+            .build()
 
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(notifId, builder.build())
+        nm.notify(notificationId, notification)
     }
 
-    fun showDeadlineCheckinNotification(
+    fun scheduleAlarmReminder(
         context: Context,
-        notifId: Int,
         eventId: String,
         title: String,
         body: String,
-        isReport: Boolean
+        triggerAtMillis: Long
     ) {
-        createChannels(context)
-        val openIntent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
-            putExtra("open_page", "schedule")
-        }
-        val contentPi = PendingIntent.getActivity(
-            context,
-            notifId,
-            openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val rawMap = prefs.getString(KEY_SCHEDULED_REMINDERS, "{}") ?: "{}"
+        val json = try { JSONObject(rawMap) } catch (_: Exception) { JSONObject() }
 
-        // زر 1: أيوة خلصته
-        val doneIntent = Intent(context, ReminderActionReceiver::class.java).apply {
-            action = ReminderActionReceiver.ACTION_MARK_DONE
-            putExtra("event_id", eventId)
-            putExtra("notif_id", notifId)
+        val entry = JSONObject().apply {
+            put("title", title)
+            put("body", body)
+            put("triggerAt", triggerAtMillis)
         }
-        val donePi = PendingIntent.getBroadcast(
-            context,
-            notifId + 10000,
-            doneIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+        json.put(eventId, entry)
+        prefs.edit().putString(KEY_SCHEDULED_REMINDERS, json.toString()).apply()
 
-        // زر 2: لسه، فكّرني بعد 3 ساعات
-        val snoozeIntent = Intent(context, ReminderActionReceiver::class.java).apply {
-            action = ReminderActionReceiver.ACTION_SNOOZE
+        val intent = Intent(context, ReminderReceiver::class.java).apply {
             putExtra("event_id", eventId)
-            putExtra("notif_id", notifId)
             putExtra("title", title)
             putExtra("body", body)
-            putExtra("is_report", isReport)
         }
-        val snoozePi = PendingIntent.getBroadcast(
+
+        val reqCode = eventId.hashCode()
+        val pi = PendingIntent.getBroadcast(
             context,
-            notifId + 20000,
-            snoozeIntent,
+            reqCode,
+            intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val builder = NotificationCompat.Builder(context, CHANNEL_DEADLINES)
-            .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle(title)
-            .setContentText(body)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setAutoCancel(true)
-            .setContentIntent(contentPi)
-            .addAction(0, if (isReport) "✅ أيوة خلصته" else "✅ جاهز", donePi)
-            .addAction(0, "⏳ لسه، فكّرني تاني", snoozePi)
+        val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val safeTrigger = maxOf(triggerAtMillis, System.currentTimeMillis() + 5_000L)
+        am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, safeTrigger, pi)
+    }
 
-        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(notifId, builder.build())
+    fun cancelAlarmReminder(context: Context, eventId: String) {
+        val intent = Intent(context, ReminderReceiver::class.java)
+        val pi = PendingIntent.getBroadcast(
+            context,
+            eventId.hashCode(),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        am.cancel(pi)
+
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val rawMap = prefs.getString(KEY_SCHEDULED_REMINDERS, "{}") ?: "{}"
+        val json = try { JSONObject(rawMap) } catch (_: Exception) { JSONObject() }
+        json.remove(eventId)
+        prefs.edit().putString(KEY_SCHEDULED_REMINDERS, json.toString()).apply()
     }
 }

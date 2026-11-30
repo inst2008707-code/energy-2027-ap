@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "EPSEPlatform"
+rootProject.name = "Energy2027"
 include(":app")

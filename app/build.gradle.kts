@@ -11,8 +11,8 @@ android {
         applicationId = "com.energy2027.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 3
-        versionName = "3.0"
+        versionCode = 5
+        versionName = "5.1"
     }
 
     buildTypes {

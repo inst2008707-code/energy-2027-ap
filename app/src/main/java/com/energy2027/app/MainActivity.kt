@@ -2,25 +2,36 @@ package com.energy2027.app
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.AlarmManager
 import android.app.DownloadManager
-import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.AlarmClock
+import android.provider.MediaStore
+import android.provider.Settings
+import android.util.Base64
 import android.webkit.*
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
-import androidx.work.*
+import androidx.core.content.FileProvider
+import androidx.core.content.pm.PackageInfoCompat
+import androidx.work.Constraints
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
 import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
@@ -29,7 +40,11 @@ class MainActivity : AppCompatActivity() {
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
 
     private val appUrl = "https://energy-2027.vercel.app/"
-    private val rootDownloadFolder = "منصة هندسة الطاقة والنظم الكهربية"
+    private val rootDownloadFolder = "Energy-2027"
+
+    private var pendingUpdateDownloadId: Long = -1L
+    private var pendingUpdateFile: File? = null
+    private var updateReceiverRegistered: Boolean = false
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -43,13 +58,71 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) { }
 
+    // العودة من شاشة السماح بتثبيت التطبيقات المجهولة لبدء تثبيت التحديث تلقائياً
+    private val installPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        val apkFile = pendingUpdateFile
+        if (apkFile != null && apkFile.exists()) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls()) {
+                launchApkInstaller(apkFile)
+            } else {
+                Toast.makeText(
+                    this,
+                    "يرجى تفعيل إذن تثبيت التحديثات لإكمال التحديث.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    // مستمع اكتمال تحميل ملف التحديث (APK) لفتح شاشة التثبيت تلقائياً
+    private val updateDownloadReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val completedId = intent?.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L) ?: -1L
+            if (completedId == -1L || completedId != pendingUpdateDownloadId) return
+
+            pendingUpdateDownloadId = -1L
+            val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            val query = DownloadManager.Query().setFilterById(completedId)
+            var success = false
+            dm.query(query)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val statusIdx = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS)
+                    if (statusIdx >= 0 && cursor.getInt(statusIdx) == DownloadManager.STATUS_SUCCESSFUL) {
+                        success = true
+                    }
+                }
+            }
+
+            val apkFile = pendingUpdateFile
+            if (success && apkFile != null && apkFile.exists()) {
+                installApkFile(apkFile)
+            } else {
+                Toast.makeText(
+                    this@MainActivity,
+                    "تعذر تحميل ملف التحديث. تأكد من الاتصال بالإنترنت وحاول مجدداً.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        NotificationHelper.ensureChannels(this)
         requestNeededPermissions()
-        NotificationHelper.createChannels(this)
         scheduleBackgroundNotifications()
+
+        ContextCompat.registerReceiver(
+            this,
+            updateDownloadReceiver,
+            IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
+            ContextCompat.RECEIVER_EXPORTED
+        )
+        updateReceiverRegistered = true
 
         webView = WebView(this)
         setContentView(webView)
@@ -97,12 +170,13 @@ class MainActivity : AppCompatActivity() {
                         <html dir="rtl" lang="ar"><head><meta charset="UTF-8">
                         <meta name="viewport" content="width=device-width, initial-scale=1.0">
                         <style>
-                          body{font-family:sans-serif;background:#070d19;color:#f1f5f9;display:flex;
+                          body{font-family:sans-serif;background:#f5f7fa;color:#1e293b;display:flex;
                                align-items:center;justify-content:center;height:100vh;margin:0;text-align:center;padding:24px;}
-                          .box{background:#111c33;padding:28px 22px;border-radius:16px;max-width:340px;width:100%;}
-                          h2{margin:0 0 10px;color:#60a5fa;}
-                          p{color:#94a3b8;font-size:14px;margin:0 0 20px;}
-                          button{background:#1d4ed8;color:#fff;border:none;padding:12px 24px;border-radius:10px;
+                          .box{background:#ffffff;padding:28px 22px;border-radius:16px;max-width:340px;width:100%;
+                               border:1px solid #e2e8f0;box-shadow:0 6px 20px rgba(15,23,42,0.06);}
+                          h2{margin:0 0 10px;color:#2b547e;}
+                          p{color:#64748b;font-size:14px;margin:0 0 20px;line-height:1.6;}
+                          button{background:#2b547e;color:#fff;border:none;padding:12px 24px;border-radius:10px;
                                  font-size:15px;font-weight:bold;cursor:pointer;width:100%;}
                         </style></head><body>
                           <div class="box">
@@ -149,27 +223,89 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        webView.loadUrl(resolveStartUrl(intent))
+        val targetPage = intent?.getStringExtra(NotificationHelper.EXTRA_TARGET_PAGE)
+        val initialUrl = if (!targetPage.isNullOrBlank()) "$appUrl#$targetPage" else appUrl
+        webView.loadUrl(initialUrl)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        setIntent(intent)
-        val targetPage = intent.getStringExtra("open_page")
-        if (!targetPage.isNullOrEmpty()) {
-            webView.evaluateJavascript("if(typeof navigateTo==='function'){navigateTo('$targetPage');}", null)
-        } else if (intent.data != null) {
-            webView.loadUrl(intent.data.toString())
+        val targetPage = intent.getStringExtra(NotificationHelper.EXTRA_TARGET_PAGE)
+        if (!targetPage.isNullOrBlank()) {
+            webView.loadUrl("$appUrl#$targetPage")
         }
     }
 
-    private fun resolveStartUrl(intent: Intent?): String {
-        val deepUri = intent?.data?.toString()
-        if (!deepUri.isNullOrEmpty() && deepUri.startsWith("https://energy-2027.vercel.app")) {
-            return deepUri
+    override fun onDestroy() {
+        if (updateReceiverRegistered) {
+            try {
+                unregisterReceiver(updateDownloadReceiver)
+            } catch (_: Exception) { }
+            updateReceiverRegistered = false
         }
-        val page = intent?.getStringExtra("open_page")
-        return if (!page.isNullOrEmpty()) "$appUrl#$page" else appUrl
+        super.onDestroy()
+    }
+
+    private fun getCurrentVersionCode(): Int {
+        return try {
+            val pInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0)
+            }
+            PackageInfoCompat.getLongVersionCode(pInfo).toInt()
+        } catch (_: Exception) {
+            1
+        }
+    }
+
+    private fun getCurrentVersionName(): String {
+        return try {
+            val pInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0)
+            }
+            pInfo.versionName ?: "1.0"
+        } catch (_: Exception) {
+            "1.0"
+        }
+    }
+
+    private fun installApkFile(apkFile: File) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+            Toast.makeText(
+                this,
+                "يرجى السماح بتثبيت التحديثات من هذا التطبيق ثم الرجوع.",
+                Toast.LENGTH_LONG
+            ).show()
+            try {
+                val permIntent = Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:$packageName")
+                )
+                installPermissionLauncher.launch(permIntent)
+            } catch (_: Exception) {
+                launchApkInstaller(apkFile)
+            }
+            return
+        }
+        launchApkInstaller(apkFile)
+    }
+
+    private fun launchApkInstaller(apkFile: File) {
+        try {
+            val apkUri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apkFile)
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(apkUri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(installIntent)
+        } catch (_: Exception) {
+            Toast.makeText(this, "تعذر فتح شاشة تثبيت التحديث.", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun scheduleBackgroundNotifications() {
@@ -177,22 +313,15 @@ class MainActivity : AppCompatActivity() {
             .setRequiredNetworkType(NetworkType.CONNECTED)
             .build()
 
-        // فحص تلقائي كل 15 دقيقة في الخلفية للإضافات الجديدة ومواعيد التسليم
-        val periodicWork = PeriodicWorkRequestBuilder<NotificationWorker>(15, TimeUnit.MINUTES)
+        val workRequest = PeriodicWorkRequestBuilder<NotificationWorker>(15, TimeUnit.MINUTES)
             .setConstraints(constraints)
             .build()
 
         WorkManager.getInstance(this).enqueueUniquePeriodicWork(
-            "EPSE_Notif_Sync",
+            "energy_2027_notif_poll",
             ExistingPeriodicWorkPolicy.KEEP,
-            periodicWork
+            workRequest
         )
-
-        // فحص فوري عند فتح التطبيق
-        val immediateWork = OneTimeWorkRequestBuilder<NotificationWorker>()
-            .setConstraints(constraints)
-            .build()
-        WorkManager.getInstance(this).enqueue(immediateWork)
     }
 
     private fun requestNeededPermissions() {
@@ -222,6 +351,51 @@ class MainActivity : AppCompatActivity() {
     }
 
     inner class WebAppInterface(private val context: Context) {
+
+        @JavascriptInterface
+        fun getAppVersionCode(): Int = getCurrentVersionCode()
+
+        @JavascriptInterface
+        fun getAppVersionName(): String = getCurrentVersionName()
+
+        @JavascriptInterface
+        fun downloadAndInstallUpdate(apkUrl: String, versionName: String) {
+            runOnUiThread {
+                try {
+                    val safeVer = sanitizeName(versionName, "new")
+                    val apkFileName = "Energy-2027-v$safeVer.apk"
+                    val downloadsDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                    if (downloadsDir != null) {
+                        val targetFile = File(downloadsDir, apkFileName)
+                        if (targetFile.exists()) targetFile.delete()
+                        pendingUpdateFile = targetFile
+                    }
+
+                    val request = DownloadManager.Request(Uri.parse(apkUrl)).apply {
+                        setTitle("تحديث تطبيق هندسة الطاقة (v$safeVer)")
+                        setDescription("جاري تحميل الإصدار الجديد...")
+                        setMimeType("application/vnd.android.package-archive")
+                        setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                        setAllowedOverMetered(true)
+                        setAllowedOverRoaming(true)
+                        setDestinationInExternalFilesDir(context, Environment.DIRECTORY_DOWNLOADS, apkFileName)
+                    }
+
+                    val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                    pendingUpdateDownloadId = dm.enqueue(request)
+                    Toast.makeText(
+                        context,
+                        "جاري تحميل التحديث (v$safeVer)... سيفتح التثبيت تلقائياً فور اكتمال التحميل.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                } catch (_: Exception) {
+                    Toast.makeText(context, "جاري فتح رابط التحديث في المتصفح...", Toast.LENGTH_SHORT).show()
+                    try {
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(apkUrl)))
+                    } catch (_: Exception) { }
+                }
+            }
+        }
 
         @JavascriptInterface
         fun downloadFile(url: String, subjectName: String, category: String, fileName: String) {
@@ -263,7 +437,7 @@ class MainActivity : AppCompatActivity() {
                     ).show()
                 } catch (_: Exception) {
                     try {
-                        val flatPath = "EPSE/${safeSubject}_${safeCategory}_$safeFile"
+                        val flatPath = "$rootDownloadFolder/${safeSubject}_${safeCategory}_$safeFile"
                         val request = DownloadManager.Request(Uri.parse(url)).apply {
                             setTitle(safeFile)
                             setDescription("$safeSubject — $safeCategory")
@@ -273,7 +447,7 @@ class MainActivity : AppCompatActivity() {
                         }
                         val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
                         dm.enqueue(request)
-                        Toast.makeText(context, "جاري الحفظ في: Downloads/EPSE", Toast.LENGTH_LONG).show()
+                        Toast.makeText(context, "جاري الحفظ في: Downloads/$rootDownloadFolder", Toast.LENGTH_LONG).show()
                     } catch (_: Exception) {
                         Toast.makeText(context, "جاري فتح التحميل في المتصفح...", Toast.LENGTH_SHORT).show()
                         try {
@@ -284,57 +458,88 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // ضبط منبه حقيقي داخل تطبيق الساعة على هاتف الطالب
         @JavascriptInterface
-        fun setPhoneAlarm(hour: Int, minute: Int, message: String) {
+        fun setPhoneAlarm(hour: Int, minute: Int, label: String) {
             runOnUiThread {
                 try {
-                    val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
-                        putExtra(AlarmClock.EXTRA_HOUR, hour)
-                        putExtra(AlarmClock.EXTRA_MINUTES, minute)
-                        putExtra(AlarmClock.EXTRA_MESSAGE, message)
+                    val alarmIntent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+                        putExtra(AlarmClock.EXTRA_HOUR, hour.coerceIn(0, 23))
+                        putExtra(AlarmClock.EXTRA_MINUTES, minute.coerceIn(0, 59))
+                        putExtra(AlarmClock.EXTRA_MESSAGE, label.ifBlank { "موعد منصة هندسة الطاقة" })
                         putExtra(AlarmClock.EXTRA_SKIP_UI, false)
                     }
-                    startActivity(intent)
+                    startActivity(alarmIntent)
                 } catch (_: Exception) {
-                    Toast.makeText(context, "تعذر فتح تطبيق المنبه على هذا الجهاز.", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, "تعذر فتح تطبيق المنبه على الهاتف.", Toast.LENGTH_SHORT).show()
                 }
             }
         }
 
-        // جدولة تذكير من التطبيق نفسه (عند الضغط عليه يفتح التطبيق مباشرة)
         @JavascriptInterface
         fun scheduleEventReminder(eventId: String, title: String, body: String, triggerAtMillis: Long) {
             runOnUiThread {
                 try {
-                    val fireIntent = Intent(context, ReminderActionReceiver::class.java).apply {
-                        action = ReminderActionReceiver.ACTION_FIRE_REMINDER
-                        putExtra("event_id", eventId)
-                        putExtra("title", title)
-                        putExtra("body", body)
-                        putExtra("is_report", title.contains("تقرير") || body.contains("تقرير"))
-                    }
-                    val reqCode = (eventId.hashCode() and 0x7fffffff) % 50000
-                    val pi = PendingIntent.getBroadcast(
-                        context,
-                        reqCode,
-                        fireIntent,
-                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    NotificationHelper.scheduleAlarmReminder(
+                        context = context,
+                        eventId = eventId,
+                        title = title,
+                        body = body,
+                        triggerAtMillis = triggerAtMillis
                     )
-                    val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-                    am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pi)
-                    Toast.makeText(context, "تم ضبط التذكير بنجاح! سيفتح التطبيق عند الضغط عليه ⏰", Toast.LENGTH_LONG).show()
+                    Toast.makeText(context, "تم ضبط تذكير التطبيق بنجاح.", Toast.LENGTH_SHORT).show()
                 } catch (_: Exception) {
-                    Toast.makeText(context, "تعذر جدولة التذكير.", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, "تعذر جدولة التذكير على الهاتف.", Toast.LENGTH_SHORT).show()
                 }
             }
         }
 
-        // مزامنة حالة إنجاز التقرير مع إشعارات الخلفية في الهاتف
         @JavascriptInterface
-        fun markEventDone(eventId: String, isDone: Boolean) {
+        fun markEventDone(eventId: String, isCompleted: Boolean) {
             val prefs = context.getSharedPreferences(NotificationHelper.PREFS_NAME, Context.MODE_PRIVATE)
-            prefs.edit().putBoolean("done_$eventId", isDone).apply()
+            val set = (prefs.getStringSet(NotificationHelper.KEY_DONE_EVENTS, emptySet()) ?: emptySet()).toMutableSet()
+            if (isCompleted) {
+                set.add(eventId)
+                NotificationHelper.cancelAlarmReminder(context, eventId)
+            } else {
+                set.remove(eventId)
+            }
+            prefs.edit().putStringSet(NotificationHelper.KEY_DONE_EVENTS, set).apply()
+        }
+
+        @JavascriptInterface
+        fun saveImageFromBase64(base64Data: String, fileName: String) {
+            runOnUiThread {
+                try {
+                    val bytes = Base64.decode(base64Data, Base64.DEFAULT)
+                    val safeName = sanitizeName(fileName, "schedule-energy-2027.png")
+                    val finalName = if (safeName.lowercase().endsWith(".png")) safeName else "$safeName.png"
+
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val values = ContentValues().apply {
+                            put(MediaStore.Images.Media.DISPLAY_NAME, finalName)
+                            put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                            put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/$rootDownloadFolder")
+                        }
+                        val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                        if (uri != null) {
+                            context.contentResolver.openOutputStream(uri)?.use { out ->
+                                out.write(bytes)
+                            }
+                            Toast.makeText(context, "تم حفظ صورة الجدول في معرض الصور ($rootDownloadFolder)", Toast.LENGTH_LONG).show()
+                            return@runOnUiThread
+                        }
+                    }
+
+                    val picturesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+                    val folder = File(picturesDir, rootDownloadFolder)
+                    if (!folder.exists()) folder.mkdirs()
+                    val outFile = File(folder, finalName)
+                    FileOutputStream(outFile).use { it.write(bytes) }
+                    Toast.makeText(context, "تم حفظ صورة الجدول في: Pictures/$rootDownloadFolder", Toast.LENGTH_LONG).show()
+                } catch (_: Exception) {
+                    Toast.makeText(context, "تعذر حفظ صورة الجدول على الجهاز.", Toast.LENGTH_SHORT).show()
+                }
+            }
         }
     }
 }
