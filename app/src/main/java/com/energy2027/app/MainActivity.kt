@@ -130,6 +130,7 @@ class MainActivity : AppCompatActivity() {
         val settings = webView.settings
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
+        @Suppress("DEPRECATION")
         settings.databaseEnabled = true
         settings.allowFileAccess = true
         settings.loadsImagesAutomatically = true
@@ -412,6 +413,7 @@ class MainActivity : AppCompatActivity() {
 
                 try {
                     if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+                        @Suppress("DEPRECATION")
                         val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
                         val targetDir = File(downloadsDir, subPath)
                         if (!targetDir.exists()) targetDir.mkdirs()
@@ -530,6 +532,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
 
+                    @Suppress("DEPRECATION")
                     val picturesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
                     val folder = File(picturesDir, rootDownloadFolder)
                     if (!folder.exists()) folder.mkdirs()
