@@ -11,13 +11,26 @@ android {
         applicationId = "com.energy2027.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "2.0"
+        versionCode = 3
+        versionName = "2.1"
+    }
+
+    signingConfigs {
+        create("permanent") {
+            storeFile = file("energy2027-signing.jks")
+            storePassword = System.getenv("SIGNING_STORE_PASSWORD") ?: "Energy2027@Tanta"
+            keyAlias = System.getenv("SIGNING_KEY_ALIAS") ?: "energy2027"
+            keyPassword = System.getenv("SIGNING_KEY_PASSWORD") ?: "Energy2027@Tanta"
+        }
     }
 
     buildTypes {
-        release {
+        getByName("debug") {
+            signingConfig = signingConfigs.getByName("permanent")
+        }
+        getByName("release") {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("permanent")
         }
     }
 
