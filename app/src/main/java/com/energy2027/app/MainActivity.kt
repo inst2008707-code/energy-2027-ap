@@ -361,7 +361,20 @@ class MainActivity : AppCompatActivity() {
         val filePath = meta.optString("filePath", "")
         val savedFile = File(filePath)
 
-        if (success && savedFile.exists() && savedFile.length() > 0L) {
+        val looksLikeErrorPage = try {
+            if (savedFile.exists() && savedFile.length() in 1L..8192L) {
+                val head = savedFile.inputStream().use { inp ->
+                    val buf = ByteArray(128)
+                    val n = inp.read(buf)
+                    if (n > 0) String(buf, 0, n, Charsets.UTF_8).trimStart() else ""
+                }
+                head.startsWith("<!DOCTYPE", ignoreCase = true) ||
+                    head.startsWith("<html", ignoreCase = true) ||
+                    (head.startsWith("{") && head.contains("\"error\""))
+            } else false
+        } catch (_: Exception) { false }
+
+        if (success && savedFile.exists() && savedFile.length() > 0L && !looksLikeErrorPage) {
             meta.put("sizeBytes", savedFile.length())
             meta.put("savedAt", System.currentTimeMillis())
             val index = loadOfflineIndexMap()
@@ -697,6 +710,7 @@ class MainActivity : AppCompatActivity() {
                     if (targetFile.exists()) targetFile.delete()
 
                     val req = DownloadManager.Request(Uri.parse(url)).apply {
+                        addRequestHeader("Referer", appUrl)
                         setTitle("حفظ أوفلاين: $title")
                         setDescription("$subjectName — $category")
                         setMimeType(mimeType.ifBlank { if (ext == ".mp4") "video/mp4" else "application/pdf" })
