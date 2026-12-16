@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.DownloadManager
 import android.content.BroadcastReceiver
+import android.content.ClipData
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -12,11 +13,11 @@ import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
-import org.json.JSONArray
-import org.json.JSONObject
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.AlarmClock
 import android.provider.MediaStore
 import android.provider.Settings
@@ -29,14 +30,24 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.content.pm.PackageInfoCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : AppCompatActivity() {
 
@@ -50,8 +61,29 @@ class MainActivity : AppCompatActivity() {
     private var pendingUpdateDownloadId: Long = -1L
     private var pendingUpdateFile: File? = null
     private var updateReceiverRegistered: Boolean = false
+
     private val offlinePrefsKey = "offline_media_index_json"
-    private val pendingOfflineDownloads = mutableMapOf<Long, JSONObject>()
+    private val offlineDownloadExecutor = Executors.newFixedThreadPool(2)
+    private val activeOfflineCancelFlags = ConcurrentHashMap<String, AtomicBoolean>()
+
+    private val progressHandler = Handler(Looper.getMainLooper())
+    private var updatePollingActive: Boolean = false
+
+    private val updateProgressPoller = object : Runnable {
+        override fun run() {
+            val updId = pendingUpdateDownloadId
+            if (updId == -1L) {
+                updatePollingActive = false
+                return
+            }
+            pollUpdateDownloadProgress(updId)
+            if (pendingUpdateDownloadId != -1L) {
+                progressHandler.postDelayed(this, 400L)
+            } else {
+                updatePollingActive = false
+            }
+        }
+    }
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -111,16 +143,7 @@ class MainActivity : AppCompatActivity() {
     private val updateDownloadReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val completedId = intent?.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L) ?: -1L
-            if (completedId == -1L) return
-
-            // التحقق أولاً إذا كان التحميل المكتمل خاصاً بملف/فيديو أوفلاين
-            val pendingOfflineMeta = pendingOfflineDownloads.remove(completedId)
-            if (pendingOfflineMeta != null) {
-                handleOfflineMediaDownloadComplete(completedId, pendingOfflineMeta)
-                return
-            }
-
-            if (completedId != pendingUpdateDownloadId) return
+            if (completedId == -1L || completedId != pendingUpdateDownloadId) return
 
             pendingUpdateDownloadId = -1L
             val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
@@ -137,8 +160,14 @@ class MainActivity : AppCompatActivity() {
 
             val apkFile = pendingUpdateFile
             if (success && apkFile != null && apkFile.exists()) {
+                runOnUiThread {
+                    webView.evaluateJavascript("if(window.onAndroidUpdateFinished) window.onAndroidUpdateFinished(true);", null)
+                }
                 installApkFile(apkFile)
             } else {
+                runOnUiThread {
+                    webView.evaluateJavascript("if(window.onAndroidUpdateFinished) window.onAndroidUpdateFinished(false);", null)
+                }
                 Toast.makeText(
                     this@MainActivity,
                     "تعذر تحميل ملف التحديث. تأكد من الاتصال بالإنترنت وحاول مجدداً.",
@@ -169,12 +198,24 @@ class MainActivity : AppCompatActivity() {
         webView = WebView(this)
         setContentView(webView)
 
+        ViewCompat.setOnApplyWindowInsetsListener(webView) { v, windowInsets ->
+            val insets = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime())
+            v.setPadding(insets.left, insets.top, insets.right, insets.bottom)
+            WindowInsetsCompat.CONSUMED
+        }
+
         val settings = webView.settings
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
         settings.databaseEnabled = true
         settings.allowFileAccess = true
         settings.loadsImagesAutomatically = true
+        settings.useWideViewPort = true
+        settings.loadWithOverviewMode = true
+        settings.textZoom = 100
+        settings.setSupportZoom(false)
+        settings.builtInZoomControls = false
+        settings.displayZoomControls = false
         settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
         settings.cacheMode = if (isNetworkAvailable()) WebSettings.LOAD_DEFAULT else WebSettings.LOAD_CACHE_ELSE_NETWORK
         settings.mediaPlaybackRequiresUserGesture = false
@@ -334,70 +375,335 @@ class MainActivity : AppCompatActivity() {
         return dir
     }
 
+    @Synchronized
     private fun loadOfflineIndexMap(): JSONObject {
         val prefs = getSharedPreferences(NotificationHelper.PREFS_NAME, Context.MODE_PRIVATE)
         val raw = prefs.getString(offlinePrefsKey, "{}") ?: "{}"
         return try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
     }
 
+    @Synchronized
     private fun saveOfflineIndexMap(obj: JSONObject) {
         val prefs = getSharedPreferences(NotificationHelper.PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit().putString(offlinePrefsKey, obj.toString()).apply()
     }
 
-    private fun handleOfflineMediaDownloadComplete(downloadId: Long, meta: JSONObject) {
-        val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-        var success = false
-        dm.query(DownloadManager.Query().setFilterById(downloadId))?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val statusIdx = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS)
-                if (statusIdx >= 0 && cursor.getInt(statusIdx) == DownloadManager.STATUS_SUCCESSFUL) {
-                    success = true
-                }
+    private fun isCorruptedHtmlOrJsonBytes(bytes: ByteArray, length: Int, expectPdf: Boolean): Boolean {
+        if (length <= 0) return true
+        val sampleLen = minOf(length, 256)
+        val head = String(bytes, 0, sampleLen, Charsets.UTF_8).trimStart()
+        val lower = head.lowercase()
+        if (lower.startsWith("<!doctype") ||
+            lower.startsWith("<html") ||
+            lower.startsWith("<head") ||
+            lower.startsWith("<script") ||
+            lower.startsWith("<?xml") ||
+            (head.startsWith("{") && lower.contains("\"error\""))
+        ) {
+            return true
+        }
+        if (expectPdf && !head.startsWith("%PDF")) {
+            return true
+        }
+        return false
+    }
+
+    private fun isCorruptedSavedFile(file: File, itemType: String): Boolean {
+        if (!file.exists() || file.length() <= 0L) return true
+        // أي ملف فيديو أو PDF أقل من 1 ميجا نفحص أول 256 بايت للتأكد أنه ليس صفحة HTML خطأ (مثل 58.4 KB)
+        if (file.length() < 1024L * 1024L) {
+            return try {
+                val buf = ByteArray(256)
+                val n = file.inputStream().use { it.read(buf) }
+                isCorruptedHtmlOrJsonBytes(buf, n, itemType == "File")
+            } catch (_: Exception) {
+                false
             }
         }
-        val key = meta.optString("key", "")
-        val title = meta.optString("title", "ملف")
-        val filePath = meta.optString("filePath", "")
-        val savedFile = File(filePath)
+        return false
+    }
 
-        val looksLikeErrorPage = try {
-            if (savedFile.exists() && savedFile.length() in 1L..8192L) {
-                val head = savedFile.inputStream().use { inp ->
-                    val buf = ByteArray(128)
-                    val n = inp.read(buf)
-                    if (n > 0) String(buf, 0, n, Charsets.UTF_8).trimStart() else ""
+    private fun startUpdatePolling() {
+        if (!updatePollingActive) {
+            updatePollingActive = true
+            progressHandler.removeCallbacks(updateProgressPoller)
+            progressHandler.postDelayed(updateProgressPoller, 300L)
+        }
+    }
+
+    private fun pollUpdateDownloadProgress(updId: Long) {
+        try {
+            val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            dm.query(DownloadManager.Query().setFilterById(updId))?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val dlIdx = cursor.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
+                    val totIdx = cursor.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
+                    val downloaded = if (dlIdx >= 0) cursor.getLong(dlIdx) else 0L
+                    val total = if (totIdx >= 0) cursor.getLong(totIdx) else -1L
+                    val pct = if (total > 0L) ((downloaded * 100L) / total).toInt().coerceIn(0, 100) else -1
+                    webView.evaluateJavascript(
+                        "if(window.onAndroidUpdateProgress) window.onAndroidUpdateProgress($pct, $downloaded, $total);",
+                        null
+                    )
                 }
-                head.startsWith("<!DOCTYPE", ignoreCase = true) ||
-                    head.startsWith("<html", ignoreCase = true) ||
-                    (head.startsWith("{") && head.contains("\"error\""))
-            } else false
-        } catch (_: Exception) { false }
+            }
+        } catch (_: Exception) { }
+    }
 
-        if (success && savedFile.exists() && savedFile.length() > 0L && !looksLikeErrorPage) {
-            meta.put("sizeBytes", savedFile.length())
-            meta.put("savedAt", System.currentTimeMillis())
-            val index = loadOfflineIndexMap()
-            index.put(key, meta)
-            saveOfflineIndexMap(index)
-            val safeKey = JSONObject.quote(key)
-            val safeTitle = JSONObject.quote(title)
-            val size = savedFile.length()
-            runOnUiThread {
+    private fun emitOfflineProgressToJs(
+        key: String,
+        title: String,
+        pct: Int,
+        downloaded: Long,
+        total: Long,
+        statusText: String
+    ) {
+        val safeKey = JSONObject.quote(key)
+        val safeTitle = JSONObject.quote(title)
+        val safeStatus = JSONObject.quote(statusText)
+        runOnUiThread {
+            if (!isDestroyed && !isFinishing) {
                 webView.evaluateJavascript(
-                    "if(window.onAndroidOfflineSaved) window.onAndroidOfflineSaved($safeKey, $safeTitle, $size);",
+                    "if(window.onAndroidOfflineProgress) window.onAndroidOfflineProgress($safeKey, $safeTitle, $pct, $downloaded, $total, $safeStatus);",
                     null
                 )
             }
-        } else {
-            if (savedFile.exists()) savedFile.delete()
-            val safeKey = JSONObject.quote(key)
-            val safeErr = JSONObject.quote("تعذر تحميل الملف للتشغيل أوفلاين. تأكد من صلاحية الرابط والإنترنت.")
-            runOnUiThread {
+        }
+    }
+
+    private fun emitOfflineSavedToJs(key: String, title: String, sizeBytes: Long) {
+        val safeKey = JSONObject.quote(key)
+        val safeTitle = JSONObject.quote(title)
+        runOnUiThread {
+            if (!isDestroyed && !isFinishing) {
+                webView.evaluateJavascript(
+                    "if(window.onAndroidOfflineSaved) window.onAndroidOfflineSaved($safeKey, $safeTitle, $sizeBytes);",
+                    null
+                )
+            }
+        }
+    }
+
+    private fun emitOfflineFailedToJs(key: String, errorMsg: String) {
+        val safeKey = JSONObject.quote(key)
+        val safeErr = JSONObject.quote(errorMsg)
+        runOnUiThread {
+            if (!isDestroyed && !isFinishing) {
                 webView.evaluateJavascript(
                     "if(window.onAndroidOfflineFailed) window.onAndroidOfflineFailed($safeKey, $safeErr);",
                     null
                 )
+            }
+        }
+    }
+
+    /**
+     * محمّل أصلي مباشر للملفات والفيديوهات الكبيرة أوفلاين (يستبدل DownloadManager):
+     * - يمرّر ترويسة Referer مع كل تحويل (Redirect) لدعم Google Drive API Key المقيّد بالدومين
+     * - يفحص Content-Type وبداية الملف لمنع حفظ صفحات HTML الوهمية (58.4 KB) كفيديو
+     * - يرسل نسبة التقدم الحقيقية (%) والحجم بالميجابايت لحظياً لشريط التحميل في الواجهة
+     */
+    private fun startNativeOfflineStreamDownload(
+        key: String,
+        itemType: String,
+        itemId: String,
+        subjectId: String,
+        subjectName: String,
+        category: String,
+        title: String,
+        startUrl: String,
+        requestedMime: String
+    ) {
+        activeOfflineCancelFlags[key]?.set(true)
+        val cancelFlag = AtomicBoolean(false)
+        activeOfflineCancelFlags[key] = cancelFlag
+
+        offlineDownloadExecutor.execute {
+            var targetFile: File? = null
+            var tempFile: File? = null
+            var conn: HttpURLConnection? = null
+            try {
+                val dir = getOfflineMediaDir()
+                if (dir == null) {
+                    emitOfflineFailedToJs(key, "تعذر الوصول لذاكرة التخزين على الهاتف.")
+                    return@execute
+                }
+
+                val isVideo = itemType == "Video" || requestedMime.startsWith("video/")
+                val ext = if (isVideo) ".mp4" else ".pdf"
+                val safeBase = sanitizeName("${itemType}_${itemId}", "media_${System.currentTimeMillis()}")
+                targetFile = File(dir, safeBase + ext)
+                tempFile = File(dir, safeBase + ext + ".part")
+                if (tempFile.exists()) tempFile.delete()
+
+                emitOfflineProgressToJs(key, title, -1, 0L, 0L, "جاري الاتصال بالخادم...")
+
+                // اتّباع التحويلات يدوياً للحفاظ على Referer و User-Agent في كل خطوة
+                var currentUrl = startUrl
+                var responseCode = -1
+                for (hop in 0 until 7) {
+                    if (cancelFlag.get()) return@execute
+                    val c = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 20_000
+                        readTimeout = 45_000
+                        instanceFollowRedirects = false
+                        setRequestProperty("Referer", appUrl)
+                        setRequestProperty("Origin", "https://energy-2027.vercel.app")
+                        setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) Energy2027App/2.6")
+                    }
+                    responseCode = c.responseCode
+                    if (responseCode in 300..399) {
+                        val loc = c.getHeaderField("Location")
+                        c.disconnect()
+                        if (loc.isNullOrBlank()) {
+                            emitOfflineFailedToJs(key, "رابط التحميل أعاد تحويلاً فارغاً.")
+                            return@execute
+                        }
+                        currentUrl = URL(URL(currentUrl), loc).toString()
+                        continue
+                    }
+                    conn = c
+                    break
+                }
+
+                val activeConn = conn
+                if (activeConn == null) {
+                    emitOfflineFailedToJs(key, "تعذر الوصول إلى رابط الملف بعد عدة تحويلات.")
+                    return@execute
+                }
+
+                if (responseCode != HttpURLConnection.HTTP_OK && responseCode != HttpURLConnection.HTTP_PARTIAL) {
+                    val errBody = try {
+                        activeConn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText().take(300) } ?: ""
+                    } catch (_: Exception) { "" }
+                    val friendly = when (responseCode) {
+                        403 -> "رفض Google Drive التحميل (403). تأكد من تفعيل مفتاح Google Drive API ومن ضبط قيود الموقع على https://energy-2027.vercel.app/*"
+                        404 -> "الملف غير متاح للعامة على Google Drive (404). اضبط مشاركة الملف إلى «أي شخص لديه الرابط (عارض)»."
+                        else -> "فشل التحميل من الخادم (HTTP $responseCode). ${if (errBody.contains("API key")) "راجع مفتاح API." else ""}".trim()
+                    }
+                    emitOfflineFailedToJs(key, friendly)
+                    return@execute
+                }
+
+                val contentType = (activeConn.contentType ?: requestedMime).lowercase()
+                if (contentType.contains("text/html") || contentType.contains("application/json")) {
+                    emitOfflineFailedToJs(
+                        key,
+                        "أعاد Google Drive صفحة ويب وليس ملف فيديو حقيقي. تأكد من حفظ Google Drive API Key في لوحة الأدمن ومن مشاركة الفيديو للعامة (أي شخص لديه الرابط)."
+                    )
+                    return@execute
+                }
+
+                val totalBytes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    activeConn.contentLengthLong
+                } else {
+                    activeConn.contentLength.toLong()
+                }
+
+                val finalMime = when {
+                    contentType.startsWith("video/") -> contentType.substringBefore(";").trim()
+                    contentType.contains("application/pdf") -> "application/pdf"
+                    isVideo -> "video/mp4"
+                    else -> "application/pdf"
+                }
+
+                var downloadedBytes = 0L
+                var lastEmitTime = 0L
+                var checkedFirstChunk = false
+
+                BufferedInputStream(activeConn.inputStream, 65536).use { input ->
+                    FileOutputStream(tempFile).use { output ->
+                        val buffer = ByteArray(65536)
+                        while (true) {
+                            if (cancelFlag.get()) {
+                                return@execute
+                            }
+                            val read = input.read(buffer)
+                            if (read == -1) break
+
+                            if (!checkedFirstChunk) {
+                                checkedFirstChunk = true
+                                if (isCorruptedHtmlOrJsonBytes(buffer, read, !isVideo)) {
+                                    emitOfflineFailedToJs(
+                                        key,
+                                        "الملف المستلم ليس فيديو/PDF صالحاً (صفحة خطأ من Google Drive). تأكد من تفعيل Google Drive API Key ومشاركة الملف للعامة."
+                                    )
+                                    return@execute
+                                }
+                            }
+
+                            output.write(buffer, 0, read)
+                            downloadedBytes += read
+
+                            val now = System.currentTimeMillis()
+                            if (now - lastEmitTime >= 250L) {
+                                lastEmitTime = now
+                                val pct = if (totalBytes > 0L) {
+                                    ((downloadedBytes * 100L) / totalBytes).toInt().coerceIn(0, 99)
+                                } else {
+                                    -1
+                                }
+                                emitOfflineProgressToJs(
+                                    key,
+                                    title,
+                                    pct,
+                                    downloadedBytes,
+                                    totalBytes,
+                                    "جاري التحميل أوفلاين..."
+                                )
+                            }
+                        }
+                        output.flush()
+                    }
+                }
+
+                if (cancelFlag.get()) {
+                    if (tempFile.exists()) tempFile.delete()
+                    return@execute
+                }
+
+                if (!tempFile.exists() || tempFile.length() <= 0L) {
+                    emitOfflineFailedToJs(key, "اكتمل التحميل بحجم فارغ، حاول مجدداً.")
+                    return@execute
+                }
+
+                if (targetFile.exists()) targetFile.delete()
+                if (!tempFile.renameTo(targetFile)) {
+                    tempFile.copyTo(targetFile, overwrite = true)
+                    tempFile.delete()
+                }
+
+                val meta = JSONObject().apply {
+                    put("key", key)
+                    put("itemType", itemType)
+                    put("itemId", itemId)
+                    put("subjectId", subjectId)
+                    put("subjectName", subjectName)
+                    put("category", category)
+                    put("title", title)
+                    put("mimeType", finalMime)
+                    put("filePath", targetFile.absolutePath)
+                    put("sizeBytes", targetFile.length())
+                    put("savedAt", System.currentTimeMillis())
+                    put("storageMode", "android")
+                }
+
+                val index = loadOfflineIndexMap()
+                index.put(key, meta)
+                saveOfflineIndexMap(index)
+
+                emitOfflineSavedToJs(key, title, targetFile.length())
+            } catch (e: Exception) {
+                if (!cancelFlag.get()) {
+                    emitOfflineFailedToJs(key, "تعذر التحميل أوفلاين: ${e.message ?: "خطأ في الاتصال"}")
+                }
+            } finally {
+                activeOfflineCancelFlags.remove(key)
+                try { conn?.disconnect() } catch (_: Exception) { }
+                if (cancelFlag.get()) {
+                    try { tempFile?.delete() } catch (_: Exception) { }
+                }
             }
         }
     }
@@ -411,6 +717,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        progressHandler.removeCallbacks(updateProgressPoller)
+        updatePollingActive = false
+        activeOfflineCancelFlags.values.forEach { it.set(true) }
+        activeOfflineCancelFlags.clear()
+        offlineDownloadExecutor.shutdownNow()
         pendingWebPermissionRequest?.let {
             try { it.deny() } catch (_: Exception) { }
         }
@@ -561,6 +872,7 @@ class MainActivity : AppCompatActivity() {
 
                     val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
                     pendingUpdateDownloadId = dm.enqueue(request)
+                    startUpdatePolling()
                     Toast.makeText(
                         context,
                         "جاري تحميل التحديث (v$safeVer)... سيفتح التثبيت تلقائياً فور اكتمال التحميل.",
@@ -697,49 +1009,22 @@ class MainActivity : AppCompatActivity() {
             url: String,
             mimeType: String
         ) {
-            runOnUiThread {
-                try {
-                    val dir = getOfflineMediaDir()
-                    if (dir == null) {
-                        Toast.makeText(context, "تعذر الوصول لذاكرة التخزين على الهاتف.", Toast.LENGTH_LONG).show()
-                        return@runOnUiThread
-                    }
-                    val ext = if (itemType == "Video" || mimeType.startsWith("video/")) ".mp4" else ".pdf"
-                    val safeFileName = sanitizeName("${itemType}_${itemId}", "media_${System.currentTimeMillis()}") + ext
-                    val targetFile = File(dir, safeFileName)
-                    if (targetFile.exists()) targetFile.delete()
+            startNativeOfflineStreamDownload(
+                key = key,
+                itemType = itemType,
+                itemId = itemId,
+                subjectId = subjectId,
+                subjectName = subjectName,
+                category = category,
+                title = title,
+                startUrl = url,
+                requestedMime = mimeType
+            )
+        }
 
-                    val req = DownloadManager.Request(Uri.parse(url)).apply {
-                        addRequestHeader("Referer", appUrl)
-                        setTitle("حفظ أوفلاين: $title")
-                        setDescription("$subjectName — $category")
-                        setMimeType(mimeType.ifBlank { if (ext == ".mp4") "video/mp4" else "application/pdf" })
-                        setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                        setAllowedOverMetered(true)
-                        setAllowedOverRoaming(true)
-                        setDestinationInExternalFilesDir(context, "OfflineMedia", safeFileName)
-                    }
-
-                    val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-                    val dlId = dm.enqueue(req)
-
-                    val meta = JSONObject().apply {
-                        put("key", key)
-                        put("itemType", itemType)
-                        put("itemId", itemId)
-                        put("subjectId", subjectId)
-                        put("subjectName", subjectName)
-                        put("category", category)
-                        put("title", title)
-                        put("mimeType", mimeType.ifBlank { if (ext == ".mp4") "video/mp4" else "application/pdf" })
-                        put("filePath", targetFile.absolutePath)
-                        put("storageMode", "android")
-                    }
-                    pendingOfflineDownloads[dlId] = meta
-                } catch (_: Exception) {
-                    Toast.makeText(context, "تعذر بدء التحميل أوفلاين.", Toast.LENGTH_LONG).show()
-                }
-            }
+        @JavascriptInterface
+        fun cancelOfflineDownload(key: String) {
+            activeOfflineCancelFlags[key]?.set(true)
         }
 
         @JavascriptInterface
@@ -747,22 +1032,26 @@ class MainActivity : AppCompatActivity() {
             return try {
                 val index = loadOfflineIndexMap()
                 val arr = JSONArray()
-                val missingKeys = mutableListOf<String>()
+                val invalidKeys = mutableListOf<String>()
                 val keys = index.keys()
                 while (keys.hasNext()) {
                     val k = keys.next()
                     val obj = index.optJSONObject(k) ?: continue
                     val fp = obj.optString("filePath", "")
+                    val itemType = obj.optString("itemType", "")
                     val f = File(fp)
-                    if (fp.isNotEmpty() && f.exists() && f.length() > 0L) {
+                    if (fp.isNotEmpty() && f.exists() && !isCorruptedSavedFile(f, itemType)) {
                         obj.put("sizeBytes", f.length())
                         arr.put(obj)
                     } else {
-                        missingKeys.add(k)
+                        if (fp.isNotEmpty() && f.exists()) {
+                            try { f.delete() } catch (_: Exception) { }
+                        }
+                        invalidKeys.add(k)
                     }
                 }
-                if (missingKeys.isNotEmpty()) {
-                    missingKeys.forEach { index.remove(it) }
+                if (invalidKeys.isNotEmpty()) {
+                    invalidKeys.forEach { index.remove(it) }
                     saveOfflineIndexMap(index)
                 }
                 arr.toString()
@@ -778,20 +1067,43 @@ class MainActivity : AppCompatActivity() {
                     val index = loadOfflineIndexMap()
                     val obj = index.optJSONObject(key)
                     val fp = obj?.optString("filePath", "") ?: ""
-                    val mime = obj?.optString("mimeType", "application/octet-stream") ?: "application/octet-stream"
+                    val itemType = obj?.optString("itemType", "") ?: ""
+                    val title = obj?.optString("title", "ملف أوفلاين") ?: "ملف أوفلاين"
+                    val mime = obj?.optString("mimeType", if (itemType == "Video") "video/mp4" else "application/pdf")
+                        ?: if (itemType == "Video") "video/mp4" else "application/pdf"
                     val f = File(fp)
-                    if (!f.exists()) {
-                        Toast.makeText(context, "الملف غير موجود على الهاتف، أعد حفظه أوفلاين.", Toast.LENGTH_LONG).show()
+
+                    if (!f.exists() || isCorruptedSavedFile(f, itemType)) {
+                        if (f.exists()) try { f.delete() } catch (_: Exception) { }
+                        index.remove(key)
+                        saveOfflineIndexMap(index)
+                        Toast.makeText(
+                            context,
+                            "هذا الملف تالف أو غير مكتمل. تم حذفه تلقائياً — اضغط «حفظ أوفلاين» لإعادة تحميله بشكل صحيح.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        webView.evaluateJavascript("if(typeof refreshOfflineIndex === 'function') refreshOfflineIndex();", null)
                         return@runOnUiThread
                     }
+
                     val uri = FileProvider.getUriForFile(context, "$packageName.fileprovider", f)
                     val viewIntent = Intent(Intent.ACTION_VIEW).apply {
                         setDataAndType(uri, mime)
+                        clipData = ClipData.newRawUri(title, uri)
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
-                    startActivity(Intent.createChooser(viewIntent, "فتح الملف أوفلاين"))
+
+                    val chooser = Intent.createChooser(viewIntent, "تشغيل: $title").apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+
+                    try {
+                        startActivity(chooser)
+                    } catch (_: Exception) {
+                        startActivity(viewIntent)
+                    }
                 } catch (_: Exception) {
-                    Toast.makeText(context, "لا يوجد مشغّل مناسب لفتح هذا الملف على الهاتف.", Toast.LENGTH_LONG).show()
+                    Toast.makeText(context, "لا يوجد مشغّل فيديو/PDF مناسب على الهاتف.", Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -814,6 +1126,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun clearAllOfflineMedia() {
             try {
+                activeOfflineCancelFlags.values.forEach { it.set(true) }
                 val dir = getOfflineMediaDir()
                 dir?.listFiles()?.forEach { it.delete() }
                 saveOfflineIndexMap(JSONObject())

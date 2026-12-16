@@ -11,8 +11,8 @@ android {
         applicationId = "com.energy2027.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 6
-        versionName = "2.4"
+        versionCode = 8
+        versionName = "2.6"
     }
 
     signingConfigs {
