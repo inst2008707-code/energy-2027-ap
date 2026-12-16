@@ -9,7 +9,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
+import org.json.JSONArray
+import org.json.JSONObject
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -46,6 +50,8 @@ class MainActivity : AppCompatActivity() {
     private var pendingUpdateDownloadId: Long = -1L
     private var pendingUpdateFile: File? = null
     private var updateReceiverRegistered: Boolean = false
+    private val offlinePrefsKey = "offline_media_index_json"
+    private val pendingOfflineDownloads = mutableMapOf<Long, JSONObject>()
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -105,7 +111,16 @@ class MainActivity : AppCompatActivity() {
     private val updateDownloadReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val completedId = intent?.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L) ?: -1L
-            if (completedId == -1L || completedId != pendingUpdateDownloadId) return
+            if (completedId == -1L) return
+
+            // التحقق أولاً إذا كان التحميل المكتمل خاصاً بملف/فيديو أوفلاين
+            val pendingOfflineMeta = pendingOfflineDownloads.remove(completedId)
+            if (pendingOfflineMeta != null) {
+                handleOfflineMediaDownloadComplete(completedId, pendingOfflineMeta)
+                return
+            }
+
+            if (completedId != pendingUpdateDownloadId) return
 
             pendingUpdateDownloadId = -1L
             val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
@@ -139,6 +154,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
 
         NotificationHelper.ensureChannels(this)
+        NotificationHelper.pruneExpiredNotifications(this)
         requestNeededPermissions()
         scheduleBackgroundNotifications()
 
@@ -160,7 +176,7 @@ class MainActivity : AppCompatActivity() {
         settings.allowFileAccess = true
         settings.loadsImagesAutomatically = true
         settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-        settings.cacheMode = WebSettings.LOAD_DEFAULT
+        settings.cacheMode = if (isNetworkAvailable()) WebSettings.LOAD_DEFAULT else WebSettings.LOAD_CACHE_ELSE_NETWORK
         settings.mediaPlaybackRequiresUserGesture = false
 
         val cookieManager = CookieManager.getInstance()
@@ -294,6 +310,83 @@ class MainActivity : AppCompatActivity() {
         val targetPage = intent?.getStringExtra(NotificationHelper.EXTRA_TARGET_PAGE)
         val initialUrl = if (!targetPage.isNullOrBlank()) "$appUrl#$targetPage" else appUrl
         webView.loadUrl(initialUrl)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        NotificationHelper.pruneExpiredNotifications(this)
+    }
+
+    private fun isNetworkAvailable(): Boolean {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val network = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private fun getOfflineMediaDir(): File? {
+        val dir = getExternalFilesDir("OfflineMedia")
+        if (dir != null && !dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    private fun loadOfflineIndexMap(): JSONObject {
+        val prefs = getSharedPreferences(NotificationHelper.PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(offlinePrefsKey, "{}") ?: "{}"
+        return try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+    }
+
+    private fun saveOfflineIndexMap(obj: JSONObject) {
+        val prefs = getSharedPreferences(NotificationHelper.PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putString(offlinePrefsKey, obj.toString()).apply()
+    }
+
+    private fun handleOfflineMediaDownloadComplete(downloadId: Long, meta: JSONObject) {
+        val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+        var success = false
+        dm.query(DownloadManager.Query().setFilterById(downloadId))?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val statusIdx = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS)
+                if (statusIdx >= 0 && cursor.getInt(statusIdx) == DownloadManager.STATUS_SUCCESSFUL) {
+                    success = true
+                }
+            }
+        }
+        val key = meta.optString("key", "")
+        val title = meta.optString("title", "ملف")
+        val filePath = meta.optString("filePath", "")
+        val savedFile = File(filePath)
+
+        if (success && savedFile.exists() && savedFile.length() > 0L) {
+            meta.put("sizeBytes", savedFile.length())
+            meta.put("savedAt", System.currentTimeMillis())
+            val index = loadOfflineIndexMap()
+            index.put(key, meta)
+            saveOfflineIndexMap(index)
+            val safeKey = JSONObject.quote(key)
+            val safeTitle = JSONObject.quote(title)
+            val size = savedFile.length()
+            runOnUiThread {
+                webView.evaluateJavascript(
+                    "if(window.onAndroidOfflineSaved) window.onAndroidOfflineSaved($safeKey, $safeTitle, $size);",
+                    null
+                )
+            }
+        } else {
+            if (savedFile.exists()) savedFile.delete()
+            val safeKey = JSONObject.quote(key)
+            val safeErr = JSONObject.quote("تعذر تحميل الملف للتشغيل أوفلاين. تأكد من صلاحية الرابط والإنترنت.")
+            runOnUiThread {
+                webView.evaluateJavascript(
+                    "if(window.onAndroidOfflineFailed) window.onAndroidOfflineFailed($safeKey, $safeErr);",
+                    null
+                )
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -577,6 +670,140 @@ class MainActivity : AppCompatActivity() {
                 set.remove(eventId)
             }
             prefs.edit().putStringSet(NotificationHelper.KEY_DONE_EVENTS, set).apply()
+        }
+
+        @JavascriptInterface
+        fun downloadOfflineMedia(
+            key: String,
+            itemType: String,
+            itemId: String,
+            subjectId: String,
+            subjectName: String,
+            category: String,
+            title: String,
+            url: String,
+            mimeType: String
+        ) {
+            runOnUiThread {
+                try {
+                    val dir = getOfflineMediaDir()
+                    if (dir == null) {
+                        Toast.makeText(context, "تعذر الوصول لذاكرة التخزين على الهاتف.", Toast.LENGTH_LONG).show()
+                        return@runOnUiThread
+                    }
+                    val ext = if (itemType == "Video" || mimeType.startsWith("video/")) ".mp4" else ".pdf"
+                    val safeFileName = sanitizeName("${itemType}_${itemId}", "media_${System.currentTimeMillis()}") + ext
+                    val targetFile = File(dir, safeFileName)
+                    if (targetFile.exists()) targetFile.delete()
+
+                    val req = DownloadManager.Request(Uri.parse(url)).apply {
+                        setTitle("حفظ أوفلاين: $title")
+                        setDescription("$subjectName — $category")
+                        setMimeType(mimeType.ifBlank { if (ext == ".mp4") "video/mp4" else "application/pdf" })
+                        setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                        setAllowedOverMetered(true)
+                        setAllowedOverRoaming(true)
+                        setDestinationInExternalFilesDir(context, "OfflineMedia", safeFileName)
+                    }
+
+                    val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                    val dlId = dm.enqueue(req)
+
+                    val meta = JSONObject().apply {
+                        put("key", key)
+                        put("itemType", itemType)
+                        put("itemId", itemId)
+                        put("subjectId", subjectId)
+                        put("subjectName", subjectName)
+                        put("category", category)
+                        put("title", title)
+                        put("mimeType", mimeType.ifBlank { if (ext == ".mp4") "video/mp4" else "application/pdf" })
+                        put("filePath", targetFile.absolutePath)
+                        put("storageMode", "android")
+                    }
+                    pendingOfflineDownloads[dlId] = meta
+                } catch (_: Exception) {
+                    Toast.makeText(context, "تعذر بدء التحميل أوفلاين.", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun listOfflineMediaJson(): String {
+            return try {
+                val index = loadOfflineIndexMap()
+                val arr = JSONArray()
+                val missingKeys = mutableListOf<String>()
+                val keys = index.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val obj = index.optJSONObject(k) ?: continue
+                    val fp = obj.optString("filePath", "")
+                    val f = File(fp)
+                    if (fp.isNotEmpty() && f.exists() && f.length() > 0L) {
+                        obj.put("sizeBytes", f.length())
+                        arr.put(obj)
+                    } else {
+                        missingKeys.add(k)
+                    }
+                }
+                if (missingKeys.isNotEmpty()) {
+                    missingKeys.forEach { index.remove(it) }
+                    saveOfflineIndexMap(index)
+                }
+                arr.toString()
+            } catch (_: Exception) {
+                "[]"
+            }
+        }
+
+        @JavascriptInterface
+        fun openOfflineMedia(key: String) {
+            runOnUiThread {
+                try {
+                    val index = loadOfflineIndexMap()
+                    val obj = index.optJSONObject(key)
+                    val fp = obj?.optString("filePath", "") ?: ""
+                    val mime = obj?.optString("mimeType", "application/octet-stream") ?: "application/octet-stream"
+                    val f = File(fp)
+                    if (!f.exists()) {
+                        Toast.makeText(context, "الملف غير موجود على الهاتف، أعد حفظه أوفلاين.", Toast.LENGTH_LONG).show()
+                        return@runOnUiThread
+                    }
+                    val uri = FileProvider.getUriForFile(context, "$packageName.fileprovider", f)
+                    val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, mime)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    startActivity(Intent.createChooser(viewIntent, "فتح الملف أوفلاين"))
+                } catch (_: Exception) {
+                    Toast.makeText(context, "لا يوجد مشغّل مناسب لفتح هذا الملف على الهاتف.", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun deleteOfflineMedia(key: String) {
+            try {
+                val index = loadOfflineIndexMap()
+                val obj = index.optJSONObject(key)
+                val fp = obj?.optString("filePath", "") ?: ""
+                if (fp.isNotEmpty()) {
+                    val f = File(fp)
+                    if (f.exists()) f.delete()
+                }
+                index.remove(key)
+                saveOfflineIndexMap(index)
+            } catch (_: Exception) { }
+        }
+
+        @JavascriptInterface
+        fun clearAllOfflineMedia() {
+            try {
+                val dir = getOfflineMediaDir()
+                dir?.listFiles()?.forEach { it.delete() }
+                saveOfflineIndexMap(JSONObject())
+            } catch (_: Exception) { }
         }
 
         @Suppress("DEPRECATION")

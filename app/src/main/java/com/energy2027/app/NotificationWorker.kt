@@ -17,6 +17,9 @@ class NotificationWorker(
     private val apiBase = "https://script.google.com/macros/s/AKfycbweDiY7uinVooKWMujU-5MoOqJy8ZK06cxNHZ28LGw0mZd-AQDmVKY084gPZBWPSliU/exec"
 
     override fun doWork(): Result {
+        // حذف أي إشعارات انتهى وقتها من شريط الإشعارات أولاً
+        NotificationHelper.pruneExpiredNotifications(applicationContext)
+
         return try {
             val prefs = applicationContext.getSharedPreferences(NotificationHelper.PREFS_NAME, Context.MODE_PRIVATE)
             val lastSeen = prefs.getLong(NotificationHelper.KEY_LAST_NOTIF_TS, 0L)
@@ -26,17 +29,41 @@ class NotificationWorker(
             val json = JSONObject(responseText)
             if (!json.optBoolean("success", false)) return Result.success()
 
+            val nowMs = System.currentTimeMillis()
+
+            // إلغاء أي إشعارات منتهية الصلاحية أبلغ عنها السيرفر
+            val expiredIds = json.optJSONArray("expiredNotifIds")
+            if (expiredIds != null) {
+                for (i in 0 until expiredIds.length()) {
+                    val expId = expiredIds.optString(i, "")
+                    if (expId.isNotEmpty()) {
+                        NotificationHelper.cancelNotification(applicationContext, expId.hashCode())
+                    }
+                }
+            }
+
+            // إلغاء تذكيرات المواعيد التي انتهى وقتها
+            val passedAssessments = json.optJSONArray("passedAssessmentIds")
+            if (passedAssessments != null) {
+                for (i in 0 until passedAssessments.length()) {
+                    val evId = passedAssessments.optString(i, "")
+                    if (evId.isNotEmpty()) {
+                        NotificationHelper.cancelNotification(applicationContext, "${evId}_48h".hashCode())
+                        NotificationHelper.cancelNotification(applicationContext, evId.hashCode())
+                    }
+                }
+            }
+
             var maxTs = lastSeen
             val notifs = json.optJSONArray("notifications")
             if (notifs != null) {
-                // أول تشغيل: نحفظ آخر طابع زمني بدون إغراق المستخدم بإشعارات قديمة
                 if (lastSeen == 0L) {
                     for (i in 0 until notifs.length()) {
                         val n = notifs.optJSONObject(i) ?: continue
                         val ts = n.optLong("timestamp", 0L)
                         if (ts > maxTs) maxTs = ts
                     }
-                    if (maxTs == 0L) maxTs = System.currentTimeMillis()
+                    if (maxTs == 0L) maxTs = nowMs
                 } else {
                     for (i in 0 until notifs.length()) {
                         val n = notifs.optJSONObject(i) ?: continue
@@ -45,7 +72,9 @@ class NotificationWorker(
                         val body = n.optString("body", "")
                         val target = n.optString("targetPage", "home")
                         val ts = n.optLong("timestamp", 0L)
+                        val expMs = n.optLong("expiresAtMs", 0L)
                         if (ts > maxTs) maxTs = ts
+                        if (expMs > 0L && nowMs >= expMs) continue
 
                         NotificationHelper.showNotification(
                             context = applicationContext,
@@ -53,7 +82,8 @@ class NotificationWorker(
                             channelId = NotificationHelper.CHANNEL_UPDATES,
                             title = title,
                             body = body,
-                            targetPage = target
+                            targetPage = target,
+                            expiresAtMs = expMs
                         )
                     }
                 }
@@ -63,7 +93,6 @@ class NotificationWorker(
             val doneSet = prefs.getStringSet(NotificationHelper.KEY_DONE_EVENTS, emptySet()) ?: emptySet()
             val shownAssessments = (prefs.getStringSet(NotificationHelper.KEY_SHOWN_ASSESSMENTS, emptySet()) ?: emptySet()).toMutableSet()
             val assessments = json.optJSONArray("upcomingAssessments")
-            val nowMs = System.currentTimeMillis()
             val limit48h = nowMs + (48L * 60L * 60L * 1000L)
 
             if (assessments != null) {
@@ -96,7 +125,8 @@ class NotificationWorker(
                         channelId = NotificationHelper.CHANNEL_REMINDERS,
                         title = title,
                         body = body,
-                        targetPage = "schedule"
+                        targetPage = "schedule",
+                        expiresAtMs = evTs
                     )
                     shownAssessments.add(alertKey)
                 }

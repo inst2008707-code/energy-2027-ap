@@ -22,6 +22,7 @@ object NotificationHelper {
     const val KEY_DONE_EVENTS = "done_events_set"
     const val KEY_SHOWN_ASSESSMENTS = "shown_assessments_set"
     const val KEY_SCHEDULED_REMINDERS = "scheduled_reminders_json"
+    const val KEY_ACTIVE_NOTIF_EXPIRIES = "active_notif_expiries_json"
     const val EXTRA_TARGET_PAGE = "extra_target_page"
 
     fun ensureChannels(context: Context) {
@@ -49,14 +50,57 @@ object NotificationHelper {
         }
     }
 
+    fun cancelNotification(context: Context, notificationId: Int) {
+        try {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.cancel(notificationId)
+        } catch (_: Exception) { }
+    }
+
+    fun pruneExpiredNotifications(context: Context) {
+        try {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val raw = prefs.getString(KEY_ACTIVE_NOTIF_EXPIRIES, "{}") ?: "{}"
+            val json = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+            val nowMs = System.currentTimeMillis()
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val expiredKeys = mutableListOf<String>()
+
+            val keys = json.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val expMs = json.optLong(k, 0L)
+                if (expMs > 0L && nowMs >= expMs) {
+                    val nid = k.toIntOrNull()
+                    if (nid != null) {
+                        try { nm.cancel(nid) } catch (_: Exception) { }
+                    }
+                    expiredKeys.add(k)
+                }
+            }
+
+            if (expiredKeys.isNotEmpty()) {
+                expiredKeys.forEach { json.remove(it) }
+                prefs.edit().putString(KEY_ACTIVE_NOTIF_EXPIRIES, json.toString()).apply()
+            }
+        } catch (_: Exception) { }
+    }
+
     fun showNotification(
         context: Context,
         notificationId: Int,
         channelId: String,
         title: String,
         body: String,
-        targetPage: String = "home"
+        targetPage: String = "home",
+        expiresAtMs: Long = 0L
     ) {
+        val nowMs = System.currentTimeMillis()
+        if (expiresAtMs > 0L && nowMs >= expiresAtMs) {
+            cancelNotification(context, notificationId)
+            return
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
                 context,
@@ -79,7 +123,7 @@ object NotificationHelper {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val notification = NotificationCompat.Builder(context, channelId)
+        val builder = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(R.drawable.ic_stat_energy)
             .setContentTitle(title)
             .setContentText(body)
@@ -87,10 +131,21 @@ object NotificationHelper {
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)
-            .build()
+
+        // إخفاء تلقائي من نظام أندرويد عند انتهاء وقت التنبيه
+        if (expiresAtMs > nowMs) {
+            builder.setTimeoutAfter(expiresAtMs - nowMs)
+            try {
+                val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                val raw = prefs.getString(KEY_ACTIVE_NOTIF_EXPIRIES, "{}") ?: "{}"
+                val json = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+                json.put(notificationId.toString(), expiresAtMs)
+                prefs.edit().putString(KEY_ACTIVE_NOTIF_EXPIRIES, json.toString()).apply()
+            } catch (_: Exception) { }
+        }
 
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(notificationId, notification)
+        nm.notify(notificationId, builder.build())
     }
 
     fun scheduleAlarmReminder(
@@ -98,7 +153,8 @@ object NotificationHelper {
         eventId: String,
         title: String,
         body: String,
-        triggerAtMillis: Long
+        triggerAtMillis: Long,
+        expiresAtMs: Long = 0L
     ) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val rawMap = prefs.getString(KEY_SCHEDULED_REMINDERS, "{}") ?: "{}"
@@ -108,6 +164,7 @@ object NotificationHelper {
             put("title", title)
             put("body", body)
             put("triggerAt", triggerAtMillis)
+            put("expiresAt", expiresAtMs)
         }
         json.put(eventId, entry)
         prefs.edit().putString(KEY_SCHEDULED_REMINDERS, json.toString()).apply()
@@ -116,6 +173,7 @@ object NotificationHelper {
             putExtra("event_id", eventId)
             putExtra("title", title)
             putExtra("body", body)
+            putExtra("expires_at", expiresAtMs)
         }
 
         val reqCode = eventId.hashCode()
